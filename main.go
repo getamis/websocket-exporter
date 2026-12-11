@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,139 +15,80 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-var (
-	websocketSuccessful = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Name: "websocket_successful",
-			Help: "( 0 = false , 1 = true )",
-		})
-	websocketResponseTime = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Name: "websocket_response_time",
-			Help: "( Time until we get EOSE in ms; 0 for failed )",
-		})
-	websocketStatusCode = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Name: "websocket_status_code",
-			Help: "( 101 is normal status code for ws )",
-		})
-
-	respCode float64
-)
+const probeTimeout = 5 * time.Second
 
 func probeHandler(w http.ResponseWriter, r *http.Request) {
-
-	messages, msOk := r.URL.Query()["message"]
-	if !msOk || len(messages) != 1 {
-		http.Error(w, "Specify one 'message' parameter", http.StatusBadRequest)
-		return
-	}
-	sendMessage := []byte(messages[0])
-
-	contains, coOk := r.URL.Query()["contains"]
-	if !coOk || len(contains) != 1 {
-		http.Error(w, "Specify one 'contains' parameter", http.StatusBadRequest)
-		return
-	}
-	contain := contains[0]
-
-	targets, trOk := r.URL.Query()["target"]
-	if !trOk || len(targets) != 1 {
-		http.Error(w, "Specify one 'target' parameter", http.StatusBadRequest)
-		return
-	}
-	target := targets[0]
-
-	ur, _ := url.Parse(target)
-
-	u := url.URL{Scheme: ur.Scheme, Host: ur.Host, Path: ur.Path, RawQuery: ur.RawQuery}
-
-	fmt.Printf("Probing %s with message %s and checkign if response contains %s\n", target, sendMessage, contain)
-
-	headers := http.Header{}
-	headers.Add("User-Agent", "websocket-exporter/0.1.0")
-
-	c, resp, errCon := websocket.DefaultDialer.Dial(u.String(), headers)
-
-	start := time.Now()
-	timeout := 5 * time.Second
-	c.SetReadDeadline(start.Add(timeout))
-	c.SetWriteDeadline(start.Add(timeout))
-
-	if resp != nil {
-		respCode = float64(resp.StatusCode)
-	} else {
-		respCode = 0
-	}
-
-	if (errCon != nil) || (float64(resp.StatusCode) != 101) {
-		websocketSuccessful.Set(0)
-		websocketStatusCode.Set(respCode)
-		websocketResponseTime.Set(0)
-	} else {
-		// send ws message
-		err := c.WriteMessage(websocket.TextMessage, sendMessage)
-		if err != nil {
-			websocketSuccessful.Set(0)
-			websocketStatusCode.Set(respCode)
-			websocketResponseTime.Set(0)
+	params := r.URL.Query()
+	for _, name := range []string{"message", "contains", "target"} {
+		if values := params[name]; len(values) != 1 {
+			http.Error(w, "Specify one '"+name+"' parameter", http.StatusBadRequest)
+			return
 		}
-	OuterLoop:
-		for {
-			select {
-			case <-time.After(timeout):
-				websocketSuccessful.Set(0)
-				websocketStatusCode.Set(respCode)
-				websocketResponseTime.Set(0)
-				break OuterLoop
-			default:
-				_, message, err := c.ReadMessage()
-				if err != nil {
-					websocketSuccessful.Set(0)
-					websocketStatusCode.Set(respCode)
-					websocketResponseTime.Set(0)
-					break OuterLoop
-				}
-				if strings.Contains(string(message), contain) {
-					websocketSuccessful.Set(1)
-					websocketStatusCode.Set(respCode)
-					websocketResponseTime.Set(float64(time.Since(start).Milliseconds()))
-					break OuterLoop
-				} else {
-					websocketSuccessful.Set(0)
-					websocketStatusCode.Set(respCode)
-					websocketResponseTime.Set(0)
-				}
+	}
+	target := params.Get("target")
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" || (u.Scheme != "ws" && u.Scheme != "wss") {
+		http.Error(w, "Invalid WebSocket target", http.StatusBadRequest)
+		return
+	}
+
+	// Each request owns its metrics; concurrent scrapers cannot overwrite them.
+	success := prometheus.NewGauge(prometheus.GaugeOpts{Name: "websocket_successful", Help: "( 0 = false , 1 = true )"})
+	responseTime := prometheus.NewGauge(prometheus.GaugeOpts{Name: "websocket_response_time", Help: "( Time until we get EOSE in ms; 0 for failed )"})
+	status := prometheus.NewGauge(prometheus.GaugeOpts{Name: "websocket_status_code", Help: "( 101 is normal status code for ws )"})
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
+	defer cancel()
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = probeTimeout
+	headers := http.Header{"User-Agent": []string{"websocket-exporter/0.1.0"}}
+	conn, resp, err := dialer.DialContext(ctx, u.String(), headers)
+	statusCode := 0
+	if resp != nil {
+		statusCode = resp.StatusCode
+		status.Set(float64(statusCode))
+	}
+	if conn != nil {
+		defer conn.Close()
+	}
+	if err != nil || conn == nil || resp == nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
+		log.Printf("WebSocket dial failed: target=%s status=%d error=%v", target, statusCode, err)
+	} else {
+		deadline, _ := ctx.Deadline()
+		err = conn.SetReadDeadline(deadline)
+		if err == nil {
+			err = conn.SetWriteDeadline(deadline)
+		}
+		if err == nil {
+			err = conn.WriteMessage(websocket.TextMessage, []byte(params.Get("message")))
+		}
+		for err == nil {
+			var message []byte
+			_, message, err = conn.ReadMessage()
+			if err == nil && strings.Contains(string(message), params.Get("contains")) {
+				success.Set(1)
+				responseTime.Set(float64(time.Since(start).Milliseconds()))
+				break
 			}
 		}
-		c.Close()
+		if err != nil {
+			log.Printf("WebSocket probe failed: target=%s status=%d error=%v", target, statusCode, err)
+		}
 	}
-
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(websocketSuccessful)
-	reg.MustRegister(websocketStatusCode)
-	reg.MustRegister(websocketResponseTime)
-
-	h := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
-	h.ServeHTTP(w, r)
+	reg.MustRegister(success, status, responseTime)
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(w, r)
 }
 
 func main() {
-
 	port := flag.Int("port", 9143, "Port Number to listen")
 	host := flag.String("host", "127.0.0.1", "Host to listen")
-
 	flag.Parse()
-
 	addr := fmt.Sprint(*host, ":", *port)
-	http.HandleFunc("/probe", func(w http.ResponseWriter, r *http.Request) {
-		probeHandler(w, r)
-	})
-
-	fmt.Println("Starting exporter on addr: ", addr)
-	err := http.ListenAndServe(addr, nil)
-	if err != nil {
-		fmt.Println("Error staring server: ", err)
-	}
-
+	http.HandleFunc("/probe", probeHandler)
+	log.Printf("Starting exporter on addr: %s", addr)
+	log.Fatal(http.ListenAndServe(addr, nil))
 }
